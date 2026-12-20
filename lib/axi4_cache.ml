@@ -470,10 +470,10 @@ struct
                    byte_enable_data ~strb:memory_write_back_strobe read_response.data
                    |: byte_enable_data ~strb:~:memory_write_back_strobe cached_read_data
                  in
-                 let%hw read_data = mux2 incoming (concat_lsb way_ram.read_data) reconstituted_read_data in 
-                 mux
-                   which_read_data_cell
-                   (split_lsb ~part_width:cell_width read_data)
+                 let%hw read_data =
+                   mux2 incoming (concat_lsb way_ram.read_data) reconstituted_read_data
+                 in
+                 mux which_read_data_cell (split_lsb ~part_width:cell_width read_data)
                in
                List.init
                  ~f:(fun ch ->
