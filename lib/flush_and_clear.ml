@@ -110,33 +110,29 @@ struct
       ; write_data = concat_lsb way_read.read_data
       }
     in
+    let ram_write =
+      List.init
+        ~f:(fun which_way ->
+          { Ram.Write.valid =
+              current_state.is Await_flush
+              &: ready_to_flush_line
+              &: (way_index ==:. which_way)
+          ; cache_address = line_address
+          ; cell_valid = gnd
+          ; address = zero Ram.Write.port_widths.address
+          ; datas = List.init ~f:(fun _ -> zero Ram.cell_width) Ram.line_width
+          ; real_wstrb = zero Ram.Write.port_widths.real_wstrb
+          ; meta_wstrb = zero Ram.Write.port_widths.meta_wstrb
+          ; dirty = zero Ram.Write.port_widths.dirty
+          })
+        Config.num_ways
+    in
     { O.active
     ; ram_read =
         List.init
           ~f:(fun _ -> { Ram.Read.valid = active; cache_address = line_address })
           Config.num_ways
-    ; ram_write =
-        (* We register the write to ease timings. This is because the final
-           write will still have taken effect by the time the first request
-           comes in. *)
-        List.init
-          ~f:(fun which_way ->
-            let base_write =
-              { Ram.Write.valid =
-                  current_state.is Await_flush
-                  &: ready_to_flush_line
-                  &: (way_index ==:. which_way)
-              ; cache_address = line_address
-              ; cell_valid = gnd
-              ; address = zero Ram.Write.port_widths.address
-              ; datas = List.init ~f:(fun _ -> zero Ram.cell_width) Ram.line_width
-              ; real_wstrb = zero Ram.Write.port_widths.real_wstrb
-              ; meta_wstrb = zero Ram.Write.port_widths.meta_wstrb
-              ; dirty = zero Ram.Write.port_widths.dirty
-              }
-            in
-            Ram.Write.Of_signal.reg reg_spec_no_clear base_write)
-          Config.num_ways
+    ; ram_write
     ; memory =
         (* We delay the memory flush by a cycle as the BRAM -> AXI4 MIG path is very tight. *)
         Memory_requester.Write.Request.Of_signal.reg reg_spec_no_clear main_memory_request

@@ -55,20 +55,11 @@ struct
     t.grid.:(bit)
   ;;
 
-  let least_row (t : _ State.t) =
-    if num_ways = 1
-    then gnd
-    else (
-      let indices =
-        List.mapi
-          ~f:(fun row_idx row ->
-            { With_valid.valid = row ==:. 0
-            ; value = of_unsigned_int ~width:(address_bits_for num_ways) row_idx
-            })
-          (rows t)
-      in
-      onehot_select indices)
+  let least_row_onehot (t : _ State.t) =
+    if num_ways = 1 then [ vdd ] else List.map (rows t) ~f:(fun row -> row ==:. 0)
   ;;
+
+  let least_row (t : _ State.t) = onehot_to_binary (concat_lsb (least_row_onehot t))
 
   let update ~way (t : _ State.t) =
     if num_ways = 1

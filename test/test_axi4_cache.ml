@@ -212,15 +212,15 @@ let%expect_test "test-set-association" =
     "Contiguous reads"
     ("stats sim"
      ((incoming 10) (incoming_write 7) (incoming_need_to_write_back 2)
-      (incoming_read_hits 1) (incoming_write_hits 4) (total_cycles 633)
+      (incoming_read_hits 1) (incoming_write_hits 4) (total_cycles 589)
       (locked_cycles 104)))
     ("stats sim"
      ((incoming 12) (incoming_write 7) (incoming_need_to_write_back 2)
-      (incoming_read_hits 3) (incoming_write_hits 4) (total_cycles 642)
+      (incoming_read_hits 3) (incoming_write_hits 4) (total_cycles 598)
       (locked_cycles 106)))
     ("stats sim"
      ((incoming 15) (incoming_write 7) (incoming_need_to_write_back 3)
-      (incoming_read_hits 3) (incoming_write_hits 4) (total_cycles 765)
+      (incoming_read_hits 3) (incoming_write_hits 4) (total_cycles 721)
       (locked_cycles 222)))
     |}]
 ;;
@@ -274,7 +274,7 @@ let%expect_test "manufactured miss" =
     ("Config width" (Axi_config.addr_bits 16))
     ("stats sim"
      ((incoming 12) (incoming_write 6) (incoming_need_to_write_back 0)
-      (incoming_read_hits 6) (incoming_write_hits 4) (total_cycles 558)
+      (incoming_read_hits 6) (incoming_write_hits 4) (total_cycles 514)
       (locked_cycles 18)))
     |}]
 ;;
@@ -309,7 +309,7 @@ let%expect_test "burst of linear writes" =
     ("stats sim"
      ((incoming 180224) (incoming_write 147456)
       (incoming_need_to_write_back 9216) (incoming_read_hits 30784)
-      (incoming_write_hits 138240) (total_cycles 791813) (locked_cycles 547521)))
+      (incoming_write_hits 138240) (total_cycles 791769) (locked_cycles 547521)))
     |}]
 ;;
 
@@ -357,7 +357,7 @@ let%expect_test "loopback" =
     ("Config width" (Axi_config.addr_bits 16))
     ("stats sim"
      ((incoming 65044) (incoming_write 40000) (incoming_need_to_write_back 38323)
-      (incoming_read_hits 1846) (incoming_write_hits 2530) (total_cycles 1422697)
+      (incoming_read_hits 1846) (incoming_write_hits 2530) (total_cycles 1422653)
       (locked_cycles 1345309)))
     Finished
     |}]

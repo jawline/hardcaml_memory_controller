@@ -213,6 +213,8 @@ struct
         ; set_cache : 'a
               [@bits cache_set_metadata_size]
               (* Metadata for each set rather than each way in the set *)
+        ; startup_clear_active : 'a
+        ; startup_clear_ram_write : 'a Ram.Write.t list [@length num_ways]
         ; ram_read : 'a Ram.O.t list [@length num_ways]
         ; read_response : 'a Memory_requester.Read.O.t
         ; write_response : 'a Memory_requester.Write.Response.t
@@ -272,45 +274,38 @@ struct
           ~f:(fun ram -> ram.meta.valid &: (ram.meta.address ==: selected_address_in_way))
           i.ram_read
       in
-      let%hw way_index =
+      let%hw line_is_in_cache = reduce ~f:( |: ) incoming_is_correct_line in
+      let which_way_onehot =
         if num_ways = 1
-        then gnd
+        then [ vdd ]
         else (
-          let way_hit =
-            List.mapi
-              ~f:(fun i is_hit ->
-                { With_valid.valid = is_hit
-                ; value = of_unsigned_int ~width:way_index_bits i
-                })
-              incoming_is_correct_line
-          in
-          let%hw any_hit = reduce ~f:( |: ) (List.map ~f:(fun t -> t.valid) way_hit) in
-          let%hw selected = onehot_select way_hit in
-          let%hw least_row = Lru_matrix.least_row unpacked_cache_q in
-          mux2 any_hit selected least_row)
+          (* If line is in cache, update it, otherwise pick a victim from the LRU *)
+          let victim_onehot = Lru_matrix.least_row_onehot unpacked_cache_q in
+          mux2
+            line_is_in_cache
+            (concat_lsb incoming_is_correct_line)
+            (concat_lsb victim_onehot)
+          |> split_lsb ~part_width:1)
       in
-      let%hw found_line_in_ways =
-        (* Do any of our ways contain the cache line we want. *)
-        reduce ~f:( |: ) incoming_is_correct_line
+      let which_way : Signal.t =
+        if num_ways = 1 then gnd else onehot_to_binary (concat_lsb which_way_onehot)
+      in
+      let way_ram : Signal.t Ram.O.t =
+        Ram.O.Of_signal.onehot_select
+          (List.map2_exn which_way_onehot i.ram_read ~f:(fun valid value ->
+             { With_valid.valid; value }))
       in
       let%hw incoming_read_is_hit =
-        (* We can reduce this since a line can only occupy a single way in any given set *)
-        List.map
-          ~f:(fun (ram, incoming_is_correct_line) ->
-            let%hw has_data_we_want_in_line =
-              selected_strb &: ram.meta.strb ==: selected_strb
-            in
-            incoming_is_correct_line &: has_data_we_want_in_line)
-          (List.zip_exn i.ram_read incoming_is_correct_line)
-        |> reduce ~f:( |: )
+        (* A line can only occupy a single way in any given set, so check the
+           requested strobe bytes against the selected way's metadata. *)
+        line_is_in_cache &: (selected_strb &: way_ram.meta.strb ==: selected_strb)
       in
-      let%hw.Ram.O.Of_signal way_ram = Ram.O.Of_signal.mux way_index i.ram_read in
       let%hw need_to_flush_line =
         let%hw flush_because_evict_on_read =
-          incoming &: ~:incoming_is_write &: ~:found_line_in_ways &: way_ram.meta.dirty
+          incoming &: ~:incoming_is_write &: ~:line_is_in_cache &: way_ram.meta.dirty
         in
         let%hw flush_because_write_miss =
-          incoming &: incoming_is_write &: ~:found_line_in_ways &: way_ram.meta.dirty
+          incoming &: incoming_is_write &: ~:line_is_in_cache &: way_ram.meta.dirty
         in
         flush_because_evict_on_read |: flush_because_write_miss
       in
@@ -323,7 +318,7 @@ struct
          read the stale data we just wrote. *)
       let%hw memory_write_back_strobe =
         let write_back_strobe =
-          mux2 found_line_in_ways ~:(way_ram.meta.strb) (ones (width way_ram.meta.strb))
+          mux2 line_is_in_cache ~:(way_ram.meta.strb) (ones (width way_ram.meta.strb))
         in
         Clocking.reg
           ~enable:issuing_read_request
@@ -347,7 +342,10 @@ struct
         List.init
           ~f:(fun which_way ->
             let cached_way_hit =
-              reg ~enable:incoming (Clocking.to_spec i.clock) (way_index ==:. which_way)
+              reg
+                ~enable:incoming
+                (Clocking.to_spec i.clock)
+                (List.nth_exn which_way_onehot which_way)
             in
             { Ram.Write.valid = read_response.finished &: cached_way_hit
             ; cell_valid = vdd
@@ -368,7 +366,8 @@ struct
       let incoming_write_back =
         List.init
           ~f:(fun which_way ->
-            { Ram.Write.valid = incoming &: incoming_is_write &: (way_index ==:. which_way)
+            { Ram.Write.valid =
+                incoming &: incoming_is_write &: List.nth_exn which_way_onehot which_way
             ; cell_valid = vdd
             ; cache_address =
                 cell_to_cache_address i.selected.address
@@ -391,7 +390,7 @@ struct
                the cell. This happens asynchronously with a transmission of
                the cell to memory in which time the cell remains locked. *)
                 (let existing_strb =
-                   repeat ~count:(width way_ram.meta.strb) found_line_in_ways
+                   repeat ~count:(width way_ram.meta.strb) line_is_in_cache
                    &: way_ram.meta.strb
                  in
                  selected_strb |: existing_strb)
@@ -422,13 +421,24 @@ struct
           (Clocking.to_spec_no_clear i.clock)
           (sel_bottom ~width:(address_bits_for line_width) byte_response_address)
       in
-      let ram_writes =
+      let request_writes =
         List.init
           ~f:(fun which_set_index ->
             Ram.Write.Of_signal.mux2
               read_response.finished
               (List.nth_exn mem_op_write_back which_set_index)
               (List.nth_exn incoming_write_back which_set_index))
+          num_ways
+      in
+      let ram_writes =
+        List.init
+          ~f:(fun which_set_index ->
+            (* Select the startup/flush write before registering the write port,
+               so the cache RAM write inputs come directly from registers. *)
+            Ram.Write.Of_signal.mux2
+              i.startup_clear_active
+              (List.nth_exn i.startup_clear_ram_write which_set_index)
+              (List.nth_exn request_writes which_set_index))
           num_ways
       in
       let ram_writes =
@@ -442,8 +452,10 @@ struct
       let ram_write_lockout =
         if delay_write_backs
         then
-          List.map ~f:(fun (write : _ Ram.Write.t) -> write.valid) ram_writes
-          |> reduce ~f:( |: )
+          reg
+            (Clocking.to_spec_no_clear i.clock)
+            (List.map ~f:(fun (write : _ Ram.Write.t) -> write.valid) request_writes
+             |> reduce ~f:( |: ))
         else gnd
       in
       let%hw unit_locked =
@@ -457,6 +469,11 @@ struct
       in
       let reg_delay_write_back t =
         if delay_write_backs then reg (Clocking.to_spec_no_clear i.clock) t else t
+      in
+      let arbitrary_startup_clear_way = List.nth_exn i.startup_clear_ram_write 0 in
+      let packed_initial_assignment =
+        Lru_matrix.State.Of_signal.(
+          { grid = of_bits Lru_matrix.initial_state.grid } |> pack)
       in
       { O.locked = unit_locked
       ; ram_write = ram_writes
@@ -532,15 +549,22 @@ struct
            if Config.register_axi_requests
            then Memory_requester.Write.Request.Of_signal.reg (Clocking.to_spec i.clock)
            else Fn.id)
-      ; write_set_cache = reg_delay_write_back incoming
+      ; write_set_cache =
+          mux2 arbitrary_startup_clear_way.valid vdd incoming |> reg_delay_write_back
       ; write_set_cache_address =
-          cell_to_cache_address i.selected.address
-          |> sel_bottom ~width:cache_addr_width
-          |> cache_to_set_address
+          mux2
+            arbitrary_startup_clear_way.valid
+            arbitrary_startup_clear_way.cache_address
+            (cell_to_cache_address i.selected.address
+             |> sel_bottom ~width:cache_addr_width
+             |> cache_to_set_address)
           |> reg_delay_write_back
       ; write_set_cache_value =
-          Lru_matrix.update ~way:way_index unpacked_cache_q
-          |> Lru_matrix.State.Of_signal.pack
+          mux2
+            arbitrary_startup_clear_way.valid
+            packed_initial_assignment
+            (Lru_matrix.update ~way:which_way unpacked_cache_q
+             |> Lru_matrix.State.Of_signal.pack)
           |> reg_delay_write_back
       ; statistics =
           { Statistics.incoming =
@@ -570,7 +594,7 @@ struct
           ; incoming_write_hits =
               Clocking.reg_fb
                 ~width:Statistics.port_widths.incoming_write_hits
-                ~enable:(incoming &: incoming_is_write &: found_line_in_ways)
+                ~enable:(incoming &: incoming_is_write &: line_is_in_cache)
                 ~f:incr
                 i.clock
           ; total_cycles =
@@ -660,26 +684,6 @@ struct
     let read_response = Memory_requester.Read.O.Of_signal.wires () in
     let write_response = Memory_requester.Write.O.Of_signal.wires () in
     let set_cache_q = wire cache_set_metadata_size in
-    let request_stage =
-      Request_stage.hierarchical
-        scope
-        { Request_stage.I.clock
-        ; selected =
-            Selected_request.Of_signal.pipeline
-              ~n:Ram.read_latency
-              (Clocking.to_spec clock)
-              arb.selected
-        ; set_cache = set_cache_q
-        ; ram_read = rams
-        ; read_response
-        ; write_response = write_response.response
-        }
-    in
-    let memory_read =
-      Memory_requester.Read.hierarchical
-        scope
-        { Memory_requester.Read.I.clock; request = request_stage.read_request; axi = dn }
-    in
     let memory_write_request = Memory_requester.Write.Request.Of_signal.wires () in
     let memory_write =
       Memory_requester.Write.hierarchical
@@ -693,6 +697,28 @@ struct
         ; rams
         ; memory = memory_write.response
         }
+    in
+    let request_stage =
+      Request_stage.hierarchical
+        scope
+        { Request_stage.I.clock
+        ; selected =
+            Selected_request.Of_signal.pipeline
+              ~n:Ram.read_latency
+              (Clocking.to_spec clock)
+              arb.selected
+        ; set_cache = set_cache_q
+        ; startup_clear_active = startup_clear.active
+        ; startup_clear_ram_write = startup_clear.ram_write
+        ; ram_read = rams
+        ; read_response
+        ; write_response = write_response.response
+        }
+    in
+    let memory_read =
+      Memory_requester.Read.hierarchical
+        scope
+        { Memory_requester.Read.I.clock; request = request_stage.read_request; axi = dn }
     in
     downstream_locked <-- (startup_clear.active |: request_stage.locked |: flush);
     let set_address =
@@ -713,38 +739,19 @@ struct
     Memory_requester.Write.Request.Of_signal.(
       memory_write_request
       <-- mux2 startup_clear.active startup_clear.memory request_stage.write_request);
-    List.iteri
-      ~f:(fun which_set ram_write ->
-        Ram.Write.Of_signal.(
-          ram_write
-          <-- Ram.Write.Of_signal.mux2
-                startup_clear.active
-                (List.nth_exn startup_clear.ram_write which_set)
-                (List.nth_exn request_stage.ram_write which_set)))
-      ram_write;
-    (set_cache_q
-     <--
-     (* We also need to set the global cache metadata on flush and clear. We do this by hijacking the writes that clear an arbitrary way in a set. *)
-     let arbitrary_startup_clear_way = List.nth_exn startup_clear.ram_write 0 in
-     let packed_initial_assignment =
-       Lru_matrix.State.Of_signal.(
-         { grid = of_bits Lru_matrix.initial_state.grid } |> pack)
-     in
-     set_cache
-       ~read:set_address
-       ~write_valid:(arbitrary_startup_clear_way.valid |: request_stage.write_set_cache)
-       ~write_address:
-         (mux2
-            arbitrary_startup_clear_way.valid
-            arbitrary_startup_clear_way.cache_address
-            request_stage.write_set_cache_address)
-       ~write_value:
-         (mux2
-            arbitrary_startup_clear_way.valid
-            packed_initial_assignment
-            request_stage.write_set_cache_value)
-       scope
-       i);
+    List.iter2_exn
+      ~f:(fun ram_write request_write ->
+        Ram.Write.Of_signal.(ram_write <-- request_write))
+      ram_write
+      request_stage.ram_write;
+    set_cache_q
+    <-- set_cache
+          ~read:set_address
+          ~write_valid:request_stage.write_set_cache
+          ~write_address:request_stage.write_set_cache_address
+          ~write_value:request_stage.write_set_cache_value
+          scope
+          i;
     { O.response = request_stage.memory_responses
     ; dn = Axi4_out.O.map2 ~f:( |: ) memory_read.axi memory_write.axi
     ; read_ready = arb.read_ready

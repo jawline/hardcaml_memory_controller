@@ -106,7 +106,10 @@ struct
             ~write_enable:(repeat ~count:(cell_width / 8) i.write.valid &: wstrb)
             ~write_address:i.write.cache_address
             ~data:write_data
-            ~read_enable:i.read.valid
+            ~read_enable:vdd
+              (* TODO: Consider if we should gate this by read.enable, it
+                 potentially makes timing worse but I think saves some power?
+                 *)
             ~read_address:i.read.cache_address
             ~read_latency
             ())
@@ -130,7 +133,7 @@ struct
              ; dirty = i.write.dirty
              }
            |> uextend ~width:min_metadata_size)
-        ~read_enable:i.read.valid
+        ~read_enable:vdd
         ~read_address:i.read.cache_address
         ~read_latency
         ()

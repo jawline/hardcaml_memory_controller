@@ -11,5 +11,6 @@ module Make (Config : sig
 
   val initial_state : Bits.t State.t
   val least_row : Signal.t State.t -> Signal.t
+  val least_row_onehot : Signal.t State.t -> Signal.t list
   val update : way:Signal.t -> Signal.t State.t -> Signal.t State.t
 end
