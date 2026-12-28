@@ -296,9 +296,12 @@ struct
              { With_valid.valid; value }))
       in
       let%hw incoming_read_is_hit =
-        (* A line can only occupy a single way in any given set, so check the
-           requested strobe bytes against the selected way's metadata. *)
-        line_is_in_cache &: (selected_strb &: way_ram.meta.strb ==: selected_strb)
+        (* A read needs all bytes of its requested cell to be valid. *)
+        let cell_index =
+          sel_bottom ~width:(address_bits_for line_width) i.selected.address
+        in
+        let cell_valid = mux cell_index (bits_lsb way_ram.meta.cell_valid) in
+        line_is_in_cache &: cell_valid
       in
       let%hw need_to_flush_line =
         let%hw flush_because_evict_on_read =

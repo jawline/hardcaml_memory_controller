@@ -30,6 +30,7 @@ module type S = sig
       ; address : 'a
       ; strb : 'a
       ; dirty : 'a
+      ; cell_valid : 'a
       }
     [@@deriving hardcaml]
   end

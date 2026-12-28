@@ -59,6 +59,7 @@ struct
       ; address : 'a [@bits memory_address_width]
       ; strb : 'a [@bits strb_width]
       ; dirty : 'a
+      ; cell_valid : 'a [@bits line_width]
       }
     [@@deriving hardcaml]
   end
@@ -116,6 +117,11 @@ struct
         (List.zip_exn i.write.datas real_wstrb_per_cell)
     in
     (* TODO: Add a small buffer for write back to avoid tight paths from the BRAM back to the BRAM *)
+    let cell_valid =
+      split_lsb ~part_width:(cell_width / 8) i.write.meta_wstrb
+      |> List.map ~f:(fun bytes_ -> reduce ~f:(&:) (bits_lsb bytes_))
+      |> concat_lsb
+    in
     let line_metadata =
       let min_metadata_size =
         Line_metadata.sum_of_port_widths |> Int.round_up ~to_multiple_of:8
@@ -131,6 +137,7 @@ struct
              ; address = i.write.address
              ; strb = i.write.meta_wstrb
              ; dirty = i.write.dirty
+             ; cell_valid
              }
            |> uextend ~width:min_metadata_size)
         ~read_enable:vdd
@@ -146,6 +153,7 @@ struct
         ; address = line_metadata.address
         ; strb = line_metadata.strb
         ; dirty = line_metadata.dirty
+        ; cell_valid = line_metadata.cell_valid
         }
     ; read_data = line_read_datas
     }
