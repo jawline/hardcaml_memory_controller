@@ -51,6 +51,27 @@ struct
     Address_utils.cache_address_to_hashed_line_address
   ;;
 
+  (* The line-address bits used to index a set are implied by which cache row
+     is being read, so only the remaining tag bits need to be compared. *)
+  let tag_bit_indices =
+    List.init ram_metadata_address_width ~f:Fn.id
+    |> List.filter ~f:(fun bit -> bit < way_index_bits || bit >= cache_addr_width)
+  ;;
+
+  let tag_of_address address =
+    concat_lsb (List.map tag_bit_indices ~f:(fun bit -> address.:(bit)))
+  ;;
+
+  let tag_match a b =
+    let reduced =
+      tree
+        ~arity:6 (* TODO: Is this better 2 than 2? We have LUT6's *) 
+        ~f:(reduce ~f:( |: ))
+        (bits_lsb (tag_of_address a ^: tag_of_address b))
+    in
+    ~:reduced
+  ;;
+
   let axi_address_width = Axi4_out.O.port_widths.awaddr
 
   let byte_enable_data ~strb t =
@@ -267,41 +288,67 @@ struct
         i.selected.line_strb
       in
       let%hw selected_address_in_way = cell_to_cache_address i.selected.address in
+      let%hw incoming_cell_index =
+        sel_bottom ~width:(address_bits_for line_width) i.selected.address
+      in
       let%hw incoming = i.selected.valid in
       let%hw incoming_is_write = i.selected.is_write in
       let%hw_list incoming_is_correct_line =
         List.map
-          ~f:(fun ram -> ram.meta.valid &: (ram.meta.address ==: selected_address_in_way))
+          ~f:(fun ram ->
+            ram.meta.valid &: tag_match ram.meta.address selected_address_in_way)
           i.ram_read
       in
       let%hw line_is_in_cache = reduce ~f:( |: ) incoming_is_correct_line in
+      let victim_onehot =
+        if num_ways = 1 then [ vdd ] else Lru_matrix.least_row_onehot unpacked_cache_q
+      in
       let which_way_onehot =
         if num_ways = 1
         then [ vdd ]
-        else (
+        else
           (* If line is in cache, update it, otherwise pick a victim from the LRU *)
-          let victim_onehot = Lru_matrix.least_row_onehot unpacked_cache_q in
           mux2
             line_is_in_cache
             (concat_lsb incoming_is_correct_line)
             (concat_lsb victim_onehot)
-          |> split_lsb ~part_width:1)
+          |> split_lsb ~part_width:1
       in
       let which_way : Signal.t =
         if num_ways = 1 then gnd else onehot_to_binary (concat_lsb which_way_onehot)
       in
       let way_ram : Signal.t Ram.O.t =
         Ram.O.Of_signal.onehot_select
-          (List.map2_exn which_way_onehot i.ram_read ~f:(fun valid value ->
+          (List.map2_exn victim_onehot i.ram_read ~f:(fun valid value ->
              { With_valid.valid; value }))
       in
+      let source_way_cells =
+        List.map i.ram_read ~f:(fun (ram : _ Ram.O.t) ->
+          mux incoming_cell_index ram.read_data)
+      in
+      let source_cell : Signal.t =
+        match num_ways with
+        | 1 -> List.hd_exn source_way_cells
+        | 2 ->
+          mux2
+            (List.nth_exn incoming_is_correct_line 1)
+            (List.nth_exn source_way_cells 1)
+            (List.nth_exn source_way_cells 0)
+        | _ ->
+          onehot_select
+            (List.map2_exn
+               incoming_is_correct_line
+               source_way_cells
+               ~f:(fun valid value -> { With_valid.valid; value }))
+      in
+      let way_cell_valid =
+        List.map i.ram_read ~f:(fun ram ->
+          mux incoming_cell_index (bits_lsb ram.meta.cell_valid))
+      in
       let%hw incoming_read_is_hit =
-        (* A read needs all bytes of its requested cell to be valid. *)
-        let cell_index =
-          sel_bottom ~width:(address_bits_for line_width) i.selected.address
-        in
-        let cell_valid = mux cell_index (bits_lsb way_ram.meta.cell_valid) in
-        line_is_in_cache &: cell_valid
+        (* A read needs all bytes of its requested cell to be valid, and the
+           line has to hit in the same way. *)
+        concat_lsb incoming_is_correct_line &: concat_lsb way_cell_valid <>:. 0
       in
       let%hw need_to_flush_line =
         let%hw flush_because_evict_on_read =
@@ -319,15 +366,19 @@ struct
       (* We issue the cache line eviction write and read concurrently. In the case that we are flushing the same cell
          (e.g., we have dws 1 and 2 and we need dw 3), we need to strobe the ram write back to make sure we don't
          read the stale data we just wrote. *)
-      let%hw memory_write_back_strobe =
-        let write_back_strobe =
-          mux2 line_is_in_cache ~:(way_ram.meta.strb) (ones (width way_ram.meta.strb))
+      let%hw memory_read_write_back_strobe =
+        let bytes_we_do_have_in_cache_for_each_way =
+          List.map2_exn incoming_is_correct_line i.ram_read ~f:(fun hit ram ->
+            repeat ~count:(width ram.meta.strb) hit &: ram.meta.strb)
+        in
+        let bytes_we_do_not_have_in_cache_for_read_way =
+          ~:(reduce ~f:( |: ) bytes_we_do_have_in_cache_for_each_way)
         in
         Clocking.reg
           ~enable:issuing_read_request
           (* Clear on finished otherwise successor reads will use the read data strobe. *)
           (Clocking.add_clear i.clock read_response.finished)
-          write_back_strobe
+          bytes_we_do_not_have_in_cache_for_read_way
       in
       let%hw awaiting_read =
         Clocking.reg
@@ -360,15 +411,19 @@ struct
             ; address =
                 byte_to_cell_address read_response.address |> cell_to_cache_address
             ; datas = split_lsb ~part_width:cell_width read_response.data
-            ; real_wstrb = memory_write_back_strobe
-            ; meta_wstrb = ones (width memory_write_back_strobe)
-            ; dirty = ~:(all_bits_set memory_write_back_strobe)
+            ; real_wstrb = memory_read_write_back_strobe
+            ; meta_wstrb = ones (width memory_read_write_back_strobe)
+            ; dirty = ~:(all_bits_set memory_read_write_back_strobe)
             })
           num_ways
       in
       let incoming_write_back =
         List.init
           ~f:(fun which_way ->
+            (* Each way has its own RAM write port, which is only enabled for
+               the selected way, so read that way's data/meta directly rather
+               than going through the shared full-line way mux. *)
+            let way_read = List.nth_exn i.ram_read which_way in
             { Ram.Write.valid =
                 incoming &: incoming_is_write &: List.nth_exn which_way_onehot which_way
             ; cell_valid = vdd
@@ -385,7 +440,7 @@ struct
                       i.selected.cache_cell_one_hot.:(which_cell)
                       i.selected.write_data
                       existing_data)
-                  way_ram.read_data
+                  way_read.read_data
             ; real_wstrb =
                 selected_strb (* Only actually write the bytes we see to RAM. *)
             ; meta_wstrb =
@@ -393,8 +448,8 @@ struct
                the cell. This happens asynchronously with a transmission of
                the cell to memory in which time the cell remains locked. *)
                 (let existing_strb =
-                   repeat ~count:(width way_ram.meta.strb) line_is_in_cache
-                   &: way_ram.meta.strb
+                   repeat ~count:(width way_read.meta.strb) line_is_in_cache
+                   &: way_read.meta.strb
                  in
                  selected_strb |: existing_strb)
             ; dirty =
@@ -483,17 +538,24 @@ struct
       ; memory_responses =
           { read_response =
               (let%hw read_data =
-                 let%hw cached_read_data =
-                   Clocking.reg ~enable:incoming i.clock (concat_lsb way_ram.read_data)
+                 let%hw cached_cell = Clocking.reg ~enable:incoming i.clock source_cell in
+                 let%hw read_response_cell =
+                   mux
+                     which_read_data_cell
+                     (split_lsb ~part_width:cell_width read_response.data)
                  in
-                 let%hw reconstituted_read_data =
-                   byte_enable_data ~strb:memory_write_back_strobe read_response.data
-                   |: byte_enable_data ~strb:~:memory_write_back_strobe cached_read_data
+                 let%hw response_cell_strb =
+                   mux
+                     which_read_data_cell
+                     (split_lsb
+                        ~part_width:(cell_width / 8)
+                        memory_read_write_back_strobe)
                  in
-                 let%hw read_data =
-                   mux2 incoming (concat_lsb way_ram.read_data) reconstituted_read_data
+                 let%hw reconstituted_cell =
+                   byte_enable_data ~strb:response_cell_strb read_response_cell
+                   |: byte_enable_data ~strb:~:response_cell_strb cached_cell
                  in
-                 mux which_read_data_cell (split_lsb ~part_width:cell_width read_data)
+                 mux2 incoming source_cell reconstituted_cell
                in
                List.init
                  ~f:(fun ch ->

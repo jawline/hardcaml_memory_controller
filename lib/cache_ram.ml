@@ -119,7 +119,7 @@ struct
     (* TODO: Add a small buffer for write back to avoid tight paths from the BRAM back to the BRAM *)
     let cell_valid =
       split_lsb ~part_width:(cell_width / 8) i.write.meta_wstrb
-      |> List.map ~f:(fun bytes_ -> reduce ~f:(&:) (bits_lsb bytes_))
+      |> List.map ~f:(fun bytes_ -> reduce ~f:( &: ) (bits_lsb bytes_))
       |> concat_lsb
     in
     let line_metadata =
